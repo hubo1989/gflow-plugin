@@ -227,7 +227,11 @@ def _recaptcha_token(cdp: _CDPConnection, project_id: str,
 
 def _find_image_url(node: Any) -> str | None:
     if isinstance(node, str):
-        if node.startswith("https://flow-content.google/image/") or node.startswith("https://storage.googleapis.com/"):
+        if (
+            node.startswith("https://flow-content.google/image/")
+            or node.startswith("https://storage.googleapis.com/")
+            or node.startswith("https://lh3.googleusercontent.com/")
+        ):
             return node
         return None
     if isinstance(node, list):
@@ -235,6 +239,81 @@ def _find_image_url(node: Any) -> str | None:
             found = _find_image_url(item)
             if found:
                 return found
+    return None
+
+
+def _cdp_fetch_bytes(port: int, target_url: str, timeout: float = 20.0) -> bytes | None:
+    """Fetch a URL inside a short-lived same-origin CDP tab."""
+    import base64
+    from gflow.auth.browser_auth import _browser_cdp_ws_url
+
+    browser = _CDPConnection(_browser_cdp_ws_url(port))
+    tid = browser.send("Target.createTarget", {"url": "about:blank", "background": True}).get("targetId")
+    if not tid:
+        browser.close()
+        return None
+    tab = None
+    try:
+        tab = _CDPConnection(f"ws://127.0.0.1:{port}/devtools/page/{tid}")
+        tab.send("Page.enable")
+        tab.send("Page.navigate", {"url": target_url})
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            state = tab.send("Runtime.evaluate", {
+                "expression": "JSON.stringify({href: location.href, ready: document.readyState})",
+                "returnByValue": True,
+            }).get("result", {}).get("value")
+            if isinstance(state, str):
+                info = json.loads(state)
+                if info.get("href") != "about:blank" and info.get("ready") in ("interactive", "complete"):
+                    break
+            time.sleep(0.2)
+        res = tab.send("Runtime.evaluate", {
+            "expression": (
+                "(async()=>{"
+                "const r=await fetch(location.href);"
+                "if(!r.ok) return JSON.stringify({ok:false,status:r.status});"
+                "const buf=new Uint8Array(await r.arrayBuffer());"
+                "let bin=''; const step=0x8000;"
+                "for(let i=0;i<buf.length;i+=step){bin+=String.fromCharCode(...buf.subarray(i,i+step));}"
+                "return JSON.stringify({ok:true,b64:btoa(bin)});"
+                "})()"
+            ),
+            "awaitPromise": True,
+            "returnByValue": True,
+        })
+        raw = res.get("result", {}).get("value")
+        if not isinstance(raw, str):
+            return None
+        out = json.loads(raw)
+        if out.get("ok") and isinstance(out.get("b64"), str):
+            return base64.b64decode(out["b64"])
+        return None
+    finally:
+        if tab is not None:
+            tab.close()
+        try:
+            browser.send("Target.closeTarget", {"targetId": tid})
+        except Exception:
+            pass
+        browser.close()
+
+
+def download_via_cdp(url: str) -> bytes | None:
+    """Download an authenticated asset URL via the account's live CDP Chrome."""
+    port = get_saved_cdp_port()
+    if not port:
+        return None
+    candidates = [url]
+    if url.startswith("https://lh3.googleusercontent.com/") and "=" not in url.rsplit("/", 1)[-1]:
+        candidates = [f"{url}=s0", url]
+    for candidate in candidates:
+        try:
+            data = _cdp_fetch_bytes(port, candidate)
+            if data:
+                return data
+        except Exception as exc:
+            logger.debug("CDP download failed for %s: %s", candidate[:80], exc)
     return None
 
 

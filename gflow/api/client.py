@@ -1260,8 +1260,24 @@ class FlowClient:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
+        if url.startswith("https://lh3.googleusercontent.com/"):
+            from gflow.api.newflow import download_via_cdp
+            data = download_via_cdp(url)
+            if data is not None:
+                output_path.write_bytes(data)
+                return output_path
+
         resp = requests.get(url, stream=True, timeout=120)
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except requests.HTTPError as exc:
+            if resp.status_code in (401, 403):
+                from gflow.api.newflow import download_via_cdp
+                data = download_via_cdp(url)
+                if data is not None:
+                    output_path.write_bytes(data)
+                    return output_path
+            raise exc
 
         with open(output_path, "wb") as f:
             for chunk in resp.iter_content(chunk_size=8192):
