@@ -37,6 +37,26 @@ class BridgeError(Exception):
         self.status = status
 
 
+SIGN_IN_MESSAGE = (
+    "Google Flow 账号需要重新登录：magpie 设置 → Providers → Google Flow，"
+    "点「打开 Google Flow 浏览器登录」并在弹出的 Chrome 里完成登录。 / "
+    "Google Flow sign-in expired: sign in again from magpie Providers → Google Flow."
+)
+
+SIGN_IN_RE = re.compile(
+    r"Session expired"
+    r"|Session endpoint returned (?:401|403|410)"
+    r"|Session endpoint returned no access_token"
+    r"|no longer signed in"
+    r"|redirected the account shell to sign-in"
+    r"|rejected the credit balance read"
+    r"|missing account cookies"
+    r"|no live Flow page session"
+    r"|sign in to gflow again",
+    re.IGNORECASE,
+)
+
+
 ASPECTS = {
     "square": "square",
     "1:1": "square",
@@ -125,9 +145,35 @@ def identity(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _cdp_pages(port: int, timeout: float = 2.0) -> list[dict]:
+    """Return open CDP page targets for a running account Chrome."""
+    import urllib.request
+
+    url = f"http://127.0.0.1:{port}/json/list"
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        targets = json.loads(resp.read().decode())
+    if not isinstance(targets, list):
+        return []
+    return [
+        t for t in targets
+        if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")
+    ]
+
+
 def usage(request: dict[str, Any]) -> dict[str, Any]:
     """Return the current Flow credit balance for magpie's auth.usage hook."""
     info = _account_info(cookies_from(request), credits_required=True)
+    port = browser_auth.get_saved_cdp_port()
+    if not port:
+        raise BridgeError(f"{SIGN_IN_MESSAGE}（原因：账号的 Chrome 里没有可用的 Flow 页面）", 401)
+    try:
+        pages = _cdp_pages(port, timeout=2.0)
+    except Exception as exc:
+        raise BridgeError(f"{SIGN_IN_MESSAGE}（原因：账号的 Chrome 里没有可用的 Flow 页面）", 401) from exc
+    if not _flow_page_ready(pages):
+        first_url = str(pages[0].get("url") or "") if pages else ""
+        reason = f"当前页面不可用（{first_url[:80]}）" if first_url else "账号的 Chrome 里没有可用的 Flow 页面"
+        raise BridgeError(f"{SIGN_IN_MESSAGE}（原因：{reason}）", 401)
     return {
         "authenticated": True,
         "email": str(info.get("email") or ""),
@@ -676,11 +722,14 @@ def _auth_cookie_header(cookies: list[dict]) -> str:
 
 
 def _flow_error_page(page: dict) -> bool:
-    """Return true for Chrome's sign-in/error target placeholders."""
+    """Return true for Chrome's sign-in/error/404 target placeholders."""
     url = str(page.get("url") or "")
     title = str(page.get("title") or "")
     location = f"{url} {title}".lower()
+    path = url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    is_404 = path.endswith("/404") or "找不到页面" in location or "page not found" in location
     return (url.startswith("chrome-error://") or url.startswith("about:blank")
+            or is_404
             or "connection failed" in location or "(-100)" in location)
 
 
@@ -1006,12 +1055,32 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(json.dumps(result, separators=(",", ":")))
         return 0
     except BridgeError as exc:
+        if SIGN_IN_RE.search(str(exc)):
+            sys.stdout.write(json.dumps(
+                {"error": {
+                    "message": f"{SIGN_IN_MESSAGE}（原因：{sanitize_error(exc)[:120]}）",
+                    "type": "sign_in_required",
+                    "status": 401,
+                }},
+                separators=(",", ":"),
+            ))
+            return 1
         sys.stdout.write(json.dumps(
             {"error": {"message": str(exc), "type": "bridge_error", "status": exc.status}},
             separators=(",", ":"),
         ))
         return 1
     except Exception as exc:
+        if SIGN_IN_RE.search(str(exc)):
+            sys.stdout.write(json.dumps(
+                {"error": {
+                    "message": f"{SIGN_IN_MESSAGE}（原因：{sanitize_error(exc)[:120]}）",
+                    "type": "sign_in_required",
+                    "status": 401,
+                }},
+                separators=(",", ":"),
+            ))
+            return 1
         sys.stdout.write(json.dumps({"error": {"message": sanitize_error(exc), "type": exc.__class__.__name__}},
                                    separators=(",", ":")))
         return 500

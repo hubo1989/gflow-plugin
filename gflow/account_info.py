@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
 from urllib.parse import urlencode
 
@@ -92,11 +93,29 @@ def _shell_headers(cookies: str) -> dict[str, str]:
     }
 
 
+def _retry_transient_request(call: Any, attempts: int = 3) -> requests.Response:
+    """Retry transient TLS/EOF errors from local proxies before failing."""
+    for attempt in range(attempts):
+        try:
+            return call()
+        except (requests.exceptions.SSLError, requests.exceptions.ConnectionError):
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.2)
+
+
 def _shell(cookies: str) -> tuple[str, dict[str, str]]:
     headers = _shell_headers(cookies)
     try:
-        response = requests.get(f"{ORIGIN}/", headers=headers, timeout=SHELL_TIMEOUT,
-                                allow_redirects=False, proxies=_proxy_for())
+        response = _retry_transient_request(
+            lambda: requests.get(
+                f"{ORIGIN}/",
+                headers={**headers, "Connection": "close"},
+                timeout=SHELL_TIMEOUT,
+                allow_redirects=False,
+                proxies=_proxy_for(),
+            )
+        )
     except requests.RequestException as exc:
         raise AccountInfoError(f"could not load Flow account shell: {type(exc).__name__}") from exc
     if response.status_code in (401, 403):
@@ -214,7 +233,7 @@ def _cdp_page_session() -> tuple[str, dict[str, Any]] | None:
     try:
         cdp = _CDPConnection(ws_url)
         page = cdp.send("Runtime.evaluate", {
-            "expression": "(async()=>{const end=Date.now()+2000;"
+            "expression": "(async()=>{const end=Date.now()+5000;"
                           "while(!window.WIZ_global_data?.SNlM0e && Date.now()<end)"
                           " await new Promise(r=>setTimeout(r,50));"
                           "const w=window.WIZ_global_data||{};"
@@ -277,9 +296,16 @@ def read_credits(identity: dict[str, Any], cookies: str = "") -> int:
     body = urlencode({"f.req": json.dumps([[[CREDITS_RPC, "[]", None, "generic"]]]), "at": at})
 
     def _post(cookie_header: str):
-        return requests.post(f"{BATCHEXECUTE}?{urlencode(query)}", data=body,
-                             headers=_rpc_headers(cookie_header or str(identity.get("cookies") or "")),
-                             timeout=RPC_TIMEOUT, allow_redirects=False, proxies=_proxy_for())
+        return _retry_transient_request(
+            lambda: requests.post(
+                f"{BATCHEXECUTE}?{urlencode(query)}",
+                data=body,
+                headers={**_rpc_headers(cookie_header or str(identity.get("cookies") or "")), "Connection": "close"},
+                timeout=RPC_TIMEOUT,
+                allow_redirects=False,
+                proxies=_proxy_for(),
+            )
+        )
 
     try:
         response = _post(cookies)

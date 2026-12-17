@@ -16,6 +16,10 @@ const fakePython = join(testDir, "fake-python");
 writeFileSync(fakeBridge, `import json, sys, base64, os, time
 req = json.load(sys.stdin)
 command = req["command"]
+fail = os.environ.get("GFLOW_FAIL_JSON")
+if fail and command in ("usage", "image", "identity"):
+    print(fail)
+    raise SystemExit(1)
 log = os.environ.get("GFLOW_REQUEST_LOG")
 if log:
     with open(log, "a", encoding="utf-8") as f:
@@ -815,4 +819,43 @@ test("package.json advertises provider discovery and includes all runtime files"
   assert.ok(pkg.keywords.includes("magpie"));
   for (const f of ["index.mjs", "gflow.mjs", "opencode.mjs", "opencode2.mjs", "README.md", "LICENSE"])
     assert.ok(pkg.files.includes(f), `${f} is not in files`);
+});
+
+test("sign_in_required 401 marks X-Magpie-Sign-In: expired on /images/generations and signIn: expired in usage", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gflow-signin-test-"));
+  const plugin = await GflowPlugin(inputFor(fakePython, dir, {}, {
+    GFLOW_FAIL_JSON: JSON.stringify({ error: { status: 401, type: "sign_in_required", message: "Google Flow 账号需要重新登录" } }),
+  }));
+  const loaded = await plugin.auth.loader(async () => ({ type: "api", key: COOKIES }));
+  const res = await loaded.fetch("https://gflow.invalid/v1/images/generations", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "gflow/nano-banana-2-lite", prompt: "apple" }),
+  });
+  assert.equal(res.status, 401);
+  assert.equal(res.headers.get("x-magpie-sign-in"), "expired");
+  const body = await res.json();
+  assert.match(body.error.message, /需要重新登录/);
+
+  const usage = await plugin.auth.usage(async () => ({ type: "api", key: COOKIES, metadata: { email: "a@b.com" } }), {});
+  assert.equal(usage.signIn, "expired");
+  assert.match(usage.error, /需要重新登录/);
+});
+
+test("non-401 reCAPTCHA error keeps X-Magpie-Sign-In: kept and signIn: kept in usage", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gflow-kept-test-"));
+  const plugin = await GflowPlugin(inputFor(fakePython, dir, {}, {
+    GFLOW_FAIL_JSON: JSON.stringify({ error: { status: 502, type: "bridge_error", message: "reCAPTCHA evaluation failed" } }),
+  }));
+  const loaded = await plugin.auth.loader(async () => ({ type: "api", key: COOKIES }));
+  const res = await loaded.fetch("https://gflow.invalid/v1/images/generations", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "gflow/nano-banana-2-lite", prompt: "apple" }),
+  });
+  assert.equal(res.status, 401);
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept");
+
+  const usage = await plugin.auth.usage(async () => ({ type: "api", key: COOKIES, metadata: { email: "a@b.com" } }), {});
+  assert.equal(usage.signIn, "kept");
 });

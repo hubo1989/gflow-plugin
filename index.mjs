@@ -292,7 +292,14 @@ function jsonResponse(body, status = 200, extra = {}) {
 function bridgeFailure(e, fallbackStatus = 502) {
   const message = String(e?.message ?? e).slice(0, 500);
   const explicit = Number(e?.status);
-  const auth = explicit === 401 || /cookie|session expired|401|unauthorized|sign in|reCAPTCHA|CDP/i.test(message);
+  if (explicit === 401) {
+    return jsonResponse(
+      { error: { message, type: "authentication_error", code: 401 } },
+      401,
+      { "X-Magpie-Sign-In": "expired" },
+    );
+  }
+  const auth = /cookie|session expired|401|unauthorized|sign in|reCAPTCHA|CDP/i.test(message);
   const status = auth ? 401 : (Number.isInteger(explicit) && explicit >= 400 && explicit < 600 ? explicit : fallbackStatus);
   return jsonResponse({ error: { message, type: "gflow_bridge_error" } }, status,
     auth ? { "x-magpie-sign-in": "kept" } : {});
@@ -607,7 +614,7 @@ export async function GflowPlugin(input, options = {}) {
       async usage(getAuth, provider, context = {}) {
         const auth = await getAuth();
         const cookies = auth?.type === "api" ? String(auth.key || "") : "";
-        if (!cookies) return { error: "No Google Flow account is signed in. Add its cookies in magpie Settings → Providers." };
+        if (!cookies) return { error: "No Google Flow account is signed in. Add its cookies in magpie Settings → Providers.", signIn: "expired" };
         const configured = Number(o.usageTimeoutMs ?? 15_000);
         const budgetMs = Number.isFinite(configured) && configured > 0 ? Math.min(configured, 15_000) : 15_000;
         const deadline = Date.now() + budgetMs;
@@ -642,6 +649,7 @@ export async function GflowPlugin(input, options = {}) {
           return {
             user: email,
             error: String(e?.message ?? e).slice(0, 300),
+            signIn: e?.status === 401 ? "expired" : "kept",
           };
         }
       },
